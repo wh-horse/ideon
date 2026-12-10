@@ -1,0 +1,2 @@
+-keep class app.ideon.core.model.** { *; }
+-keepclassmembers class app.ideon.core.model.** { *; }

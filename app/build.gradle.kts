@@ -11,8 +11,8 @@ android {
     namespace = "app.ideon"
     compileSdk = 35
 
-    val appVersionCode = providers.gradleProperty("IDEON_VERSION_CODE").orNull?.toIntOrNull() ?: 2000
-    val appVersionName = providers.gradleProperty("IDEON_VERSION_NAME").orNull?.takeIf { it.isNotBlank() } ?: "0.2.0"
+    val appVersionCode = providers.gradleProperty("IDEON_VERSION_CODE").orNull?.toIntOrNull() ?: 2010
+    val appVersionName = providers.gradleProperty("IDEON_VERSION_NAME").orNull?.takeIf { it.isNotBlank() } ?: "0.2.1"
     val defaultUpdateRepo = (providers.gradleProperty("IDEON_UPDATE_REPO").orNull ?: "").replace("\"", "").trim()
 
     val customKeystorePath = (providers.environmentVariable("IDEON_KEYSTORE_PATH").orNull

@@ -7,8 +7,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,7 +55,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,7 +73,10 @@ import app.ideon.core.model.SketchObject
 import app.ideon.core.model.SketchPoint
 import app.ideon.core.model.StrokeBeautifier
 import app.ideon.core.model.StrokeBeautifyResult
+import app.ideon.ui.components.CameraSnapshot
 import app.ideon.ui.components.IdeonIcons
+import app.ideon.ui.components.MultiTouchCameraMath
+import app.ideon.ui.components.PointerSample
 import app.ideon.ui.theme.IdeonColors
 import app.ideon.ui.theme.parseHexColor
 import kotlin.math.ceil
@@ -117,6 +122,17 @@ fun SketchEditorScreen(
     val density = LocalDensity.current.density
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val textMeasurer = rememberTextMeasurer()
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val rootView = LocalView.current
+
+    LaunchedEffect(sketch.id) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+        imm?.hideSoftInputFromWindow(rootView.windowToken, 0)
+    }
 
     var currentSketch by remember(sketch.id) { mutableStateOf(sketch) }
     val undoStack = remember(sketch.id) { mutableStateListOf<SketchDocument>() }
@@ -312,18 +328,19 @@ fun SketchEditorScreen(
                         awaitPointerEventScope {
                             while (true) {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                val initialPressed = currentEvent.changes.filter { it.pressed }
                                 val startScreen = down.position
                                 var curCam = latestCamera
                                 val startWorld = curCam.screenToWorld(startScreen.x, startScreen.y)
                                 val tool = latestTool
 
-                                val hitOnDown = if (tool == SketchTool.SELECT || tool == SketchTool.ERASER) {
+                                val hitOnDown = if (initialPressed.size < 2 && (tool == SketchTool.SELECT || tool == SketchTool.ERASER)) {
                                     hitTestSketchObject(latestSketch, startWorld)
                                 } else null
 
                                 // Check all 4 resize corner handles if an object is already selected
                                 val selectedResizeTarget: Pair<SketchObject, CornerHandle>? =
-                                    if (tool == SketchTool.SELECT && latestSelectedId != null) {
+                                    if (initialPressed.size < 2 && tool == SketchTool.SELECT && latestSelectedId != null) {
                                         val found = latestSketch.layers.firstNotNullOfOrNull { l ->
                                             if (l.locked || !l.visible) null
                                             else l.objects.firstOrNull { it.id == latestSelectedId }
@@ -335,25 +352,28 @@ fun SketchEditorScreen(
                                         } else null
                                     } else null
 
-                                var wasMultiTouch = false
-                                var prevPointerCount = 1
+                                var wasMultiTouch = initialPressed.size >= 2
+                                var prevPointers: Map<Long, Offset> = initialPressed.associate { it.id.value to it.position }
                                 var pastSlop = false
                                 var totalDelta = Offset.Zero
-                                var prevCentroid = startScreen
                                 val strokePoints = ArrayList<SketchPoint>()
                                 val snapshotBeforeMove = latestSketch
-                                val movingObjId = if (tool == SketchTool.SELECT && selectedResizeTarget == null) hitOnDown?.second?.id else null
+                                val movingObjId = if (!wasMultiTouch && tool == SketchTool.SELECT && selectedResizeTarget == null) {
+                                    hitOnDown?.second?.id
+                                } else null
 
-                                if (tool == SketchTool.BRUSH) {
-                                    strokePoints += SketchPoint(startWorld.x, startWorld.y)
-                                    draftObject = SketchObject.Stroke(
-                                        id = "draft",
-                                        points = strokePoints.toList(),
-                                        colorHex = latestColorHex,
-                                        strokeWidth = latestBrushWidth,
-                                    )
-                                } else if (tool == SketchTool.ERASER && hitOnDown != null) {
-                                    deleteObjectById(hitOnDown.second.id)
+                                if (!wasMultiTouch) {
+                                    if (tool == SketchTool.BRUSH) {
+                                        strokePoints += SketchPoint(startWorld.x, startWorld.y)
+                                        draftObject = SketchObject.Stroke(
+                                            id = "draft",
+                                            points = strokePoints.toList(),
+                                            colorHex = latestColorHex,
+                                            strokeWidth = latestBrushWidth,
+                                        )
+                                    } else if (tool == SketchTool.ERASER && hitOnDown != null) {
+                                        deleteObjectById(hitOnDown.second.id)
+                                    }
                                 }
 
                                 while (true) {
@@ -362,37 +382,39 @@ fun SketchEditorScreen(
                                     if (active.isEmpty()) break
 
                                     if (active.size >= 2) {
-                                        val centroid = event.calculateCentroid(useCurrent = true)
-                                        val zoomDelta = event.calculateZoom()
-                                        if (!wasMultiTouch || active.size != prevPointerCount) {
-                                            // Re-anchor centroid on pointer transition so camera never jumps upward
+                                        if (!wasMultiTouch) {
                                             wasMultiTouch = true
-                                            prevPointerCount = active.size
                                             draftObject = null
                                             if (pastSlop && (movingObjId != null || selectedResizeTarget != null)) {
                                                 currentSketch = snapshotBeforeMove
                                             }
-                                            prevCentroid = centroid
-                                            active.forEach { it.consume() }
-                                            continue
                                         }
-                                        val anchor = curCam.screenToWorld(prevCentroid.x, prevCentroid.y)
-                                        val newZoom = (curCam.zoom * zoomDelta).coerceIn(0.2f, 4.0f)
-                                        val newScale = newZoom * density
-                                        curCam = curCam.copy(
-                                            offsetX = anchor.x - (centroid.x - canvasSize.width * 0.5f) / newScale,
-                                            offsetY = anchor.y - (centroid.y - canvasSize.height * 0.5f) / newScale,
-                                            zoom = newZoom,
+                                        val samples = active.map { PointerSample(it.id.value, it.position) }
+                                        val nextSnap = MultiTouchCameraMath.step(
+                                            prevPointers = prevPointers,
+                                            curPointers = samples,
+                                            current = CameraSnapshot(curCam.offsetX, curCam.offsetY, curCam.zoom),
+                                            canvasWidthPx = canvasSize.width.toFloat(),
+                                            canvasHeightPx = canvasSize.height.toFloat(),
+                                            density = density,
+                                            minZoom = 0.2f,
+                                            maxZoom = 4.0f,
                                         )
-                                        camera = curCam
-                                        prevCentroid = centroid
+                                        if (nextSnap != null) {
+                                            curCam = curCam.copy(
+                                                offsetX = nextSnap.offsetX,
+                                                offsetY = nextSnap.offsetY,
+                                                zoom = nextSnap.zoom,
+                                            )
+                                            camera = curCam
+                                        }
+                                        prevPointers = active.associate { it.id.value to it.position }
                                         active.forEach { it.consume() }
                                         continue
                                     }
 
                                     val ch = active.first()
-                                    prevCentroid = ch.position
-                                    prevPointerCount = 1
+                                    prevPointers = mapOf(ch.id.value to ch.position)
                                     if (wasMultiTouch) {
                                         ch.consume()
                                         continue

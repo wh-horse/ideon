@@ -23,8 +23,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -88,6 +86,9 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -114,7 +115,10 @@ import app.ideon.core.model.SpatialViewportIndex
 import app.ideon.core.model.ViewportState
 import app.ideon.core.storage.AutosaveStatus
 import app.ideon.core.storage.ProjectRevisionSummary
+import app.ideon.ui.components.CameraSnapshot
 import app.ideon.ui.components.IdeonIcons
+import app.ideon.ui.components.MultiTouchCameraMath
+import app.ideon.ui.components.PointerSample
 import app.ideon.ui.home.formatBlockCount
 import app.ideon.ui.page.PageEditorSheet
 import app.ideon.ui.sketch.SketchEditorScreen
@@ -149,6 +153,16 @@ fun GraphEditorScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val rootView = LocalView.current
+
+    fun dismissSoftKeyboard() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+        imm?.hideSoftInputFromWindow(rootView.windowToken, 0)
+    }
 
     val assetBitmaps = remember(context) { mutableStateMapOf<String, ImageBitmap>() }
     var pendingImageCallback by remember { mutableStateOf<((String, Int, Int) -> Unit)?>(null) }
@@ -198,6 +212,13 @@ fun GraphEditorScreen(
 
     val openPageNode = state.openPageNode
     val openSketch = state.openSketch
+
+    LaunchedEffect(openSketch != null) {
+        if (openSketch != null) {
+            dismissSoftKeyboard()
+        }
+    }
+
     BackHandler {
         when {
             openSketch != null -> viewModel.closeSketch()
@@ -579,9 +600,11 @@ fun GraphEditorScreen(
                                 viewModel.updateNodeBlocks(node.id, blocks, coalesceKey)
                             },
                             onOpenSketch = { sketchId, sketchTitle ->
+                                dismissSoftKeyboard()
                                 viewModel.openSketch(sketchId, sketchTitle)
                             },
                             onCreateSketch = { targetNodeId, sketchTitle ->
+                                dismissSoftKeyboard()
                                 viewModel.createAndOpenSketchForNode(targetNodeId, sketchTitle)
                             },
                             onImportImageForPage = { onImported ->
@@ -724,6 +747,8 @@ private fun InteractiveGraphCanvas(
 
     var sizePx by remember { mutableStateOf(IntSize.Zero) }
     var liveViewport by remember(projectId) { mutableStateOf<ViewportState?>(null) }
+    var gestureActive by remember(projectId) { mutableStateOf(false) }
+    var gestureGeneration by remember(projectId) { mutableStateOf(0) }
     var liveDragNodeOverride by remember(projectId) { mutableStateOf<Pair<String, Offset>?>(null) }
     var liveResizeNodeOverride by remember(projectId) { mutableStateOf<Pair<String, Size>?>(null) }
     var liveGuides by remember(projectId) { mutableStateOf<List<AlignmentGuide>>(emptyList()) }
@@ -743,7 +768,9 @@ private fun InteractiveGraphCanvas(
     var lastEmptyTapTimeMs by remember { mutableStateOf(0L) }
 
     LaunchedEffect(viewport) {
-        liveViewport = null
+        if (!gestureActive) {
+            liveViewport = null
+        }
     }
 
     Canvas(
@@ -759,7 +786,10 @@ private fun InteractiveGraphCanvas(
                     while (true) {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
                         flingJob?.cancel()
+                        val myGestureGen = ++gestureGeneration
+                        gestureActive = true
 
+                        val initialPressed = currentEvent.changes.filter { it.pressed }
                         val startPos = firstDown.position
                         var currentViewport = liveViewport ?: latestViewport
                         val cameraAtDown = CameraTransform(
@@ -778,43 +808,45 @@ private fun InteractiveGraphCanvas(
                         var nodeInitialPos = Offset.Zero
                         var nodeInitialSize = Size.Zero
 
-                        val selNode = curGraph.nodes.firstOrNull { it.id == latestSelectedNodeId && it.groupId !in collapsedGroupIds }
-                        if (selNode != null) {
-                            val portScreen = cameraAtDown.worldToScreen(
-                                selNode.x + selNode.width * 0.5f,
-                                selNode.y + selNode.height,
-                            )
-                            val gripScreen = cameraAtDown.worldToScreen(
-                                selNode.x + selNode.width,
-                                selNode.y + selNode.height,
-                            )
-                            val hitR = 28f * density
-                            when {
-                                hypot(startPos.x - portScreen.x, startPos.y - portScreen.y) <= hitR -> {
-                                    dragTarget = DragTarget.CONNECT_PORT
-                                    targetNode = selNode
-                                    liveConnectSourceId = selNode.id
-                                    liveConnectScreenEnd = startPos
-                                    liveDragOverNode = true
-                                }
-                                hypot(startPos.x - gripScreen.x, startPos.y - gripScreen.y) <= hitR -> {
-                                    dragTarget = DragTarget.RESIZE_NODE
-                                    targetNode = selNode
-                                    nodeInitialSize = Size(selNode.width, selNode.height)
+                        if (initialPressed.size < 2) {
+                            val selNode = curGraph.nodes.firstOrNull { it.id == latestSelectedNodeId && it.groupId !in collapsedGroupIds }
+                            if (selNode != null) {
+                                val portScreen = cameraAtDown.worldToScreen(
+                                    selNode.x + selNode.width * 0.5f,
+                                    selNode.y + selNode.height,
+                                )
+                                val gripScreen = cameraAtDown.worldToScreen(
+                                    selNode.x + selNode.width,
+                                    selNode.y + selNode.height,
+                                )
+                                val hitR = 28f * density
+                                when {
+                                    hypot(startPos.x - portScreen.x, startPos.y - portScreen.y) <= hitR -> {
+                                        dragTarget = DragTarget.CONNECT_PORT
+                                        targetNode = selNode
+                                        liveConnectSourceId = selNode.id
+                                        liveConnectScreenEnd = startPos
+                                        liveDragOverNode = true
+                                    }
+                                    hypot(startPos.x - gripScreen.x, startPos.y - gripScreen.y) <= hitR -> {
+                                        dragTarget = DragTarget.RESIZE_NODE
+                                        targetNode = selNode
+                                        nodeInitialSize = Size(selNode.width, selNode.height)
+                                    }
                                 }
                             }
-                        }
 
-                        if (dragTarget == DragTarget.PAN_CANVAS) {
-                            val hitNode = curGraph.nodes.asReversed().firstOrNull { node ->
-                                node.groupId !in collapsedGroupIds &&
-                                    worldAtDown.x in node.x..(node.x + node.width) &&
-                                    worldAtDown.y in node.y..(node.y + node.height)
-                            }
-                            if (hitNode != null) {
-                                dragTarget = DragTarget.MOVE_NODE
-                                targetNode = hitNode
-                                nodeInitialPos = Offset(hitNode.x, hitNode.y)
+                            if (dragTarget == DragTarget.PAN_CANVAS) {
+                                val hitNode = curGraph.nodes.asReversed().firstOrNull { node ->
+                                    node.groupId !in collapsedGroupIds &&
+                                        worldAtDown.x in node.x..(node.x + node.width) &&
+                                        worldAtDown.y in node.y..(node.y + node.height)
+                                }
+                                if (hitNode != null) {
+                                    dragTarget = DragTarget.MOVE_NODE
+                                    targetNode = hitNode
+                                    nodeInitialPos = Offset(hitNode.x, hitNode.y)
+                                }
                             }
                         }
 
@@ -823,12 +855,11 @@ private fun InteractiveGraphCanvas(
 
                         var pastSlop = false
                         var totalDelta = Offset.Zero
-                        var wasMultiTouch = false
-                        var prevPointerCount = 1
-                        var prevCentroid = startPos
+                        var wasMultiTouch = initialPressed.size >= 2
+                        var prevPointers: Map<Long, Offset> = initialPressed.associate { it.id.value to it.position }
                         var longPressTriggered = false
 
-                        val longPressJob = if (targetNode != null && dragTarget == DragTarget.MOVE_NODE) {
+                        val longPressJob = if (!wasMultiTouch && targetNode != null && dragTarget == DragTarget.MOVE_NODE) {
                             val hitId = targetNode.id
                             scope.launch {
                                 delay(longPressTimeoutMs)
@@ -844,50 +875,42 @@ private fun InteractiveGraphCanvas(
                             val activeChanges = event.changes.filter { it.pressed }
                             if (activeChanges.isEmpty()) break
 
-                            val activeCount = activeChanges.size
-                            if (activeCount >= 2) {
-                                val centroid = event.calculateCentroid(useCurrent = true)
-                                if (!wasMultiTouch || activeCount != prevPointerCount) {
-                                    // Re-anchor cleanly when 2nd/3rd finger lands without jumping camera!
+                            if (activeChanges.size >= 2) {
+                                if (!wasMultiTouch) {
                                     wasMultiTouch = true
-                                    prevPointerCount = activeCount
-                                    prevCentroid = centroid
                                     longPressJob?.cancel()
                                     liveConnectSourceId = null
                                     liveConnectScreenEnd = null
                                     liveDragNodeOverride = null
                                     liveResizeNodeOverride = null
                                     liveGuides = emptyList()
-                                    activeChanges.forEach { it.consume() }
-                                    continue
                                 }
-
-                                val rawZoom = event.calculateZoom()
-                                val zoomChange = if (rawZoom.isFinite() && rawZoom > 0.1f) rawZoom else 1f
-                                val camBefore = CameraTransform(
-                                    currentViewport,
-                                    sizePx.width.toFloat(),
-                                    sizePx.height.toFloat(),
-                                    density,
+                                val samples = activeChanges.map { PointerSample(it.id.value, it.position) }
+                                val nextSnap = MultiTouchCameraMath.step(
+                                    prevPointers = prevPointers,
+                                    curPointers = samples,
+                                    current = CameraSnapshot(
+                                        offsetX = currentViewport.offsetX,
+                                        offsetY = currentViewport.offsetY,
+                                        zoom = currentViewport.zoom,
+                                    ),
+                                    canvasWidthPx = sizePx.width.toFloat(),
+                                    canvasHeightPx = sizePx.height.toFloat(),
+                                    density = density,
+                                    minZoom = 0.14f,
+                                    maxZoom = 2.8f,
                                 )
-                                val anchorWorld = camBefore.screenToWorld(prevCentroid.x, prevCentroid.y)
-                                val newZoom = (currentViewport.zoom * zoomChange).coerceIn(0.14f, 2.8f)
-                                val newScale = newZoom * density
-                                val newOffsetX = anchorWorld.x - (centroid.x - sizePx.width * 0.5f) / newScale
-                                val newOffsetY = anchorWorld.y - (centroid.y - sizePx.height * 0.5f) / newScale
-
-                                currentViewport = ViewportState(newOffsetX, newOffsetY, newZoom)
-                                liveViewport = currentViewport
-                                onViewportChange(currentViewport)
-                                prevCentroid = centroid
-                                prevPointerCount = activeCount
+                                if (nextSnap != null) {
+                                    currentViewport = ViewportState(nextSnap.offsetX, nextSnap.offsetY, nextSnap.zoom)
+                                    liveViewport = currentViewport
+                                }
+                                prevPointers = activeChanges.associate { it.id.value to it.position }
                                 activeChanges.forEach { it.consume() }
                                 continue
                             }
 
                             val change: PointerInputChange = activeChanges.first()
-                            prevPointerCount = 1
-                            prevCentroid = change.position
+                            prevPointers = mapOf(change.id.value to change.position)
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
 
                             if (wasMultiTouch) {
@@ -913,7 +936,6 @@ private fun InteractiveGraphCanvas(
                                             offsetY = currentViewport.offsetY - delta.y / scale,
                                         )
                                         liveViewport = currentViewport
-                                        onViewportChange(currentViewport)
                                     }
                                     DragTarget.MOVE_NODE -> {
                                         val node = targetNode
@@ -1077,30 +1099,46 @@ private fun InteractiveGraphCanvas(
                                         val speed = hypot(vel.x, vel.y)
                                         if (speed > 260f) {
                                             flingJob = scope.launch {
-                                                var lastVal = Offset.Zero
-                                                val animState = AnimationState(
-                                                    typeConverter = Offset.VectorConverter,
-                                                    initialValue = Offset.Zero,
-                                                    initialVelocity = Offset(vel.x, vel.y),
-                                                )
-                                                animState.animateDecay(exponentialDecay(frictionMultiplier = 2.2f)) {
-                                                    val step = value - lastVal
-                                                    lastVal = value
-                                                    val vp = liveViewport ?: latestViewport
-                                                    val sc = vp.zoom * density
-                                                    val nextVp = vp.copy(
-                                                        offsetX = vp.offsetX - step.x / sc,
-                                                        offsetY = vp.offsetY - step.y / sc,
+                                                try {
+                                                    var lastVal = Offset.Zero
+                                                    val animState = AnimationState(
+                                                        typeConverter = Offset.VectorConverter,
+                                                        initialValue = Offset.Zero,
+                                                        initialVelocity = Offset(vel.x, vel.y),
                                                     )
-                                                    liveViewport = nextVp
-                                                    onViewportChange(nextVp)
+                                                    animState.animateDecay(exponentialDecay(frictionMultiplier = 2.2f)) {
+                                                        val step = value - lastVal
+                                                        lastVal = value
+                                                        val vp = liveViewport ?: latestViewport
+                                                        val sc = vp.zoom * density
+                                                        val nextVp = vp.copy(
+                                                            offsetX = vp.offsetX - step.x / sc,
+                                                            offsetY = vp.offsetY - step.y / sc,
+                                                        )
+                                                        liveViewport = nextVp
+                                                    }
+                                                } finally {
+                                                    onViewportChange(liveViewport ?: currentViewport)
+                                                    if (gestureGeneration == myGestureGen) {
+                                                        gestureActive = false
+                                                    }
                                                 }
                                             }
+                                        } else {
+                                            onViewportChange(currentViewport)
+                                            gestureActive = false
                                         }
                                     }
                                     DragTarget.NONE -> Unit
                                 }
                             }
+                        }
+
+                        if (wasMultiTouch) {
+                            onViewportChange(currentViewport)
+                            gestureActive = false
+                        } else if (dragTarget != DragTarget.PAN_CANVAS || !pastSlop) {
+                            gestureActive = false
                         }
 
                         liveDragNodeOverride = null
